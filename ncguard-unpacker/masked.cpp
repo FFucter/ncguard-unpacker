@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace ncg::masked {
@@ -107,7 +109,19 @@ namespace ncg::masked {
             }
         };
 
-        constexpr Layout kClassic{ 0, 50, 62, 2, 64 }, kFull{ 4, 48, 60, 4, 68 };
+        constexpr Layout kClassic{ 0, 50, 62, 2, 64 }, kFull{ 4, 48, 60, 4, 68 }, kPrefixed44{ 4, 32, 44, 4, 52 };
+
+        struct Profile {
+            std::string_view layout, generation;
+            Layout lay;
+            const char* entry_key_hex;
+        };
+
+        constexpr std::array<Profile, 3> kProfiles = { {
+            { "classic", "2026-12", kClassic, "c9a147bef577f6e7cb7adfc5795b06a02ab0212eacb63d6b02b919ac62086513" },
+            { "prefixed-60", "2026-12-09", kFull, "c186602b6e9959a41b076e2a6e477bb75422cce1d3fed3a46229a9fde8f57e32" },
+            { "prefixed-44", "2026-12-16", kPrefixed44, "89c6f0be9e103d5bd68c44ab5a5f3a61d495a9a9c07286d45621418e03507a2b" },
+        } };
 
         // First byte of a record's entry under a candidate entry key.
         Byte first_entry_byte(const Bytes& entry_key, const Bytes& stream, const Record& r, const Layout& lay)
@@ -171,10 +185,6 @@ namespace ncg::masked {
         constexpr std::size_t kKeyOffset = 0x21e, kKeyOffsetKey = 0x120, kNonceOffset = 0x22e, kNonceOffsetKey = 0x124;
         constexpr std::array<std::size_t, 3> kProbed = { 0x2c, 0x3c, 0x54 };
         constexpr std::array<Byte, 13> kLocator = { 0xe8, 0, 0, 0, 0, 0x58, 0x48, 0x05, 8, 0, 0, 0, 0xc3 };
-
-        // Fallbacks, one per record layout
-        constexpr char kEntryHashKeyHex[] = "c9a147bef577f6e7cb7adfc5795b06a02ab0212eacb63d6b02b919ac62086513";
-        constexpr char kFullEntryHashKeyHex[] = "c186602b6e9959a41b076e2a6e477bb75422cce1d3fed3a46229a9fde8f57e32";
 
         struct Section {
             U32 vsize, rva, raw_size, raw;
@@ -411,12 +421,13 @@ namespace ncg::masked {
     chacha::CodeBlock decode_code_block(Bytes stream, const pe::Module* bbt, std::string* note)
     {
         const View v(stream);
-        const auto parse = [&](bool full) -> std::optional<std::vector<Record>> {
-            const Layout lay = full ? kFull : kClassic;
+
+        const auto parse = [&](const Layout& lay) -> std::optional<std::vector<Record>> {
+            const std::size_t stride = lay.payload_at + lay.pad_size;
             std::vector<Record> records;
             std::size_t cursor = 0;
 
-            while (cursor + 64 <= stream.size()) {
+            while (cursor + stride <= stream.size()) {
                 const U32 rva = v.d(cursor), len = v.d(cursor + 4);
                 if (!rva)
                     break;
@@ -426,7 +437,7 @@ namespace ncg::masked {
                     return {};
 
                 records.push_back({ rva, cursor });
-                cursor += 64 + len;
+                cursor += stride + len;
             }
 
             if (records.empty() || stream.size() - cursor != lay.terminator ||
@@ -436,49 +447,60 @@ namespace ncg::masked {
             return records;
         };
 
-        const auto classic = parse(false), full = parse(true);
-        bool use_full;
+        std::array<std::optional<std::vector<Record>>, kProfiles.size()> parsed;
+        std::vector<std::size_t> fits;
 
-        if (classic && full) {
-            // Structurally ambiguous: record 0 is decoded both ways; a real entry starts with a REX prefix or a push, garbage under the wrong layout almost never does.
-            const auto plausible = [&](bool full_layout) {
-                const Byte b = first_entry_byte(from_hex(full_layout ? kFullEntryHashKeyHex : kEntryHashKeyHex), stream, { v.d(0), 0 },
-                                                full_layout ? kFull : kClassic);
-                return (b & 0xf0) == 0x40 || (b & 0xf8) == 0x50;
-            };
+        for (std::size_t i = 0; i < kProfiles.size(); ++i) {
+            parsed[i] = parse(kProfiles[i].lay);
 
-            const bool c = plausible(false), f = plausible(true);
-            if (c == f)
+            if (parsed[i])
+                fits.push_back(i);
+        }
+
+        if (fits.empty())
+            throw FormatError("code-block: no record layout parses");
+
+        if (fits.size() > 1) {
+            std::vector<std::size_t> plausible;
+
+            for (const std::size_t i : fits) {
+                const Byte b = first_entry_byte(from_hex(kProfiles[i].entry_key_hex), stream, { v.d(0), 0 }, kProfiles[i].lay);
+
+                if (is_rex(b) || (b & 0xf8) == 0x50)
+                    plausible.push_back(i);
+            }
+
+            if (plausible.size() != 1)
                 throw FormatError("code-block: ambiguous record layout");
 
-            use_full = f;
-        } else if (classic)
-            use_full = false;
-        else if (full)
-            use_full = true;
-        else
-            throw FormatError("code-block: neither record layout parses");
+            fits = plausible;
+        }
 
-        const Layout& lay = use_full ? kFull : kClassic;
-        std::vector<Record> records = std::move(use_full ? full : classic).value();
+        const Profile& profile = kProfiles[fits.front()];
+        const Layout& lay = profile.lay;
+        std::vector<Record> records = std::move(*parsed[fits.front()]);
         std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) { return a.rva < b.rva; });
 
         for (std::size_t k = 1; k < records.size(); ++k)
             if (records[k].rva < U64(records[k - 1].rva) + lay.image_len(v.d(records[k - 1].offset + 4)))
                 throw FormatError("code-block: overlapping entry at " + hex(records[k].rva));
 
-        Bytes entry_key = from_hex(use_full ? kFullEntryHashKeyHex : kEntryHashKeyHex);
+        Bytes entry_key = from_hex(profile.entry_key_hex);
         const std::optional<Bytes> recovered = bbt ? recover_entry_key(*bbt, stream, records, lay) : std::nullopt;
 
         if (recovered)
             entry_key = *recovered;
 
-        if (note)
-            *note = recovered ? "code-block entry key recovered from the bbt module"
-                     : !use_full ? (bbt ? "[warn] code-block entry key not recoverable from the bbt module; using the built-in one"
-                                        : "code-block entry key: built-in (the carrier has no bbt module)")
-                                 : "[warn] code-block entry key: built-in constant of the 2026-12-09 record layout "
-                                   "(no recovery from the module yet)";
+        if (note) {
+            if (recovered)
+                *note = "code-block entry key recovered from the bbt module";
+            else if (profile.lay.prefix == 0)     // the classic layout is the only one without a prefix
+                *note = bbt ? "[warn] code-block entry key not recoverable from the bbt module; using the built-in one"
+                            : "code-block entry key: built-in (the carrier has no bbt module)";
+            else
+                *note = std::string("[warn] code-block entry key: built-in constant of the ") + std::string(profile.generation) +
+                        " record layout " + std::string(profile.layout) + " (no recovery from the module yet)";
+        }
 
         chacha::CodeBlock cb;
         std::vector<std::size_t> offsets;
@@ -488,7 +510,7 @@ namespace ncg::masked {
             const Byte* meta = stream.data() + r.offset + 12;
             const std::size_t stored = v.d(r.offset + 4), len = lay.image_len(v.d(r.offset + 4)), at = cb.decoded.size();
 
-            // The cipher runs over the whole length field (2026-12-09: including the prefix), then the prefix goes.
+            // The cipher runs over the whole length field (the prefixed layouts: including the prefix), then the prefix goes.
             const Bytes digest = crypto::blake2s({ meta, lay.meta_size }, entry_key);
             std::array<Byte, 16> iv;
             std::copy_n(meta + lay.meta_size - 16, iv.size(), iv.begin());

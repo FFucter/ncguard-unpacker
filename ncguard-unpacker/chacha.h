@@ -19,7 +19,6 @@ namespace ncg::chacha {
 
     enum class Variant { Layered, OuterOnly };
 
-    // One ChaCha20 stream. counter0 is the counter of the block that covers stream offset 0.
     struct Stream {
         std::array<U32, 4> constants = kConstants;
         std::array<U32, 8> key{};
@@ -29,7 +28,6 @@ namespace ncg::chacha {
         bool operator==(const Stream&) const = default;
     };
 
-    // A carrier's outer streams: the one of record 0 and the one of every other slot.
     struct Streams {
         Stream primary, secondary;
     };
@@ -39,7 +37,9 @@ namespace ncg::chacha {
     std::size_t key_set_count();
     std::string_view key_set_name(std::size_t set);
     bool inner_from_file(std::size_t set);
-    bool has_code_block_stream(std::size_t set);
+
+    std::size_t code_block_table_count();
+    const Stream& code_block_table(std::size_t table);
 
     struct Selection {
         Variant variant;
@@ -79,13 +79,11 @@ namespace ncg::chacha {
     };
 
     struct CodeBlock {
-        Bytes stream;    // the table with both layers removed; holds the entry bytes of the clear layout
+        Bytes stream; // the table with both layers removed; holds the entry bytes of the clear layout
         std::vector<CodeEntry> entries;
-        Bytes decoded;   // holds the entry bytes of the AES-CTR layout (2026-12), else empty
+        Bytes decoded; // holds the entry bytes of the AES-CTR layout (2026-12), else empty
     };
 
-    // Both record layouts: clear entries (2026-11 and earlier) and AES-CTR entries (2026-12).
-    // `bbt` lets the AES-CTR entry key be recovered from the module instead of using the built-in one.
-    CodeBlock parse_code_block(const std::vector<Bytes>& regions, std::size_t set, const pe::Module* bbt, std::string* note);
+    CodeBlock parse_code_block(const std::vector<Bytes>& regions, const Stream& table, const pe::Module* bbt, std::string* note);
     CodeBlock parse_code_block(const std::vector<Bytes>& regions, const KeyMaterial& km, const pe::Module* bbt, std::string* note);
 }

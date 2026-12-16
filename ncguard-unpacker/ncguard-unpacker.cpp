@@ -9,6 +9,8 @@
 //   chacha, 2026-12-09: "masked slots" table behind the relocation directory (a full mask per slot), the
 //                      stream parameters in inline data records behind backward calls, AES-CTR code-block
 //                      entries with a 4-byte decrypted prefix
+//   chacha, 2026-12-16: the same carrier (labels NUL-terminated since 2026-12-11); code-block entries
+//                      with 32 metadata bytes instead of 48, under a new table stream and entry key
 // Legacy and the older ChaCha carriers give up their keys: the stub's stack frames (legacy XOR keys,
 // 2026-12 stream parameters), the carrier's own bytes and the bbt module (code-block keys) are read from
 // the file and validated; the built-in key sets in chacha.cpp and the built-in entry keys in masked.cpp
@@ -115,7 +117,7 @@ namespace ncg {
             if (argc < 2 || argc > 3) {
                 std::cout << "Usage: ncguard-unpacker <packed.exe> [outdir]\n"
                              "Default outdir: directory containing the unpacker executable.\n"
-                             "The generation (legacy XOR/LZSS, ChaCha20/raw-DEFLATE g38, 2026-12 or 2026-12-09) is detected automatically.\n";
+                             "The generation (legacy XOR/LZSS, ChaCha20/raw-DEFLATE g38, 2026-12, 2026-12-09 or 2026-12-16) is detected automatically.\n";
                 return 2;
             }
 
@@ -332,17 +334,14 @@ namespace ncg {
                 if (km) {
                     cb = chacha::parse_code_block(*code_block, *km, bbt, &note);
                 } else {
-                    for (std::size_t set = 0; set < chacha::key_set_count() && !cb; ++set) {
-                        if (!chacha::has_code_block_stream(set))
-                            continue;
-
+                    for (std::size_t table = 0; table < chacha::code_block_table_count() && !cb; ++table) {
                         try {
-                            cb = chacha::parse_code_block(*code_block, set, bbt, &note);
+                            cb = chacha::parse_code_block(*code_block, chacha::code_block_table(table), bbt, &note);
                         } catch (const FormatError&) {}
                     }
 
                     if (!cb)
-                        throw FormatError("code-block: no built-in key set decodes the table");
+                        throw FormatError("code-block: no built-in table stream decodes the table");
                 }
 
                 if (!note.empty())

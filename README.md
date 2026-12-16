@@ -12,6 +12,7 @@ Four generations are detected automatically:
 | ChaCha, g38 (2026-11) | per-slot XOR keys | two fixed ChaCha layers + raw DEFLATE | clear, under one more ChaCha layer |
 | ChaCha, 2026-12 | masked labels, key block | outer ChaCha layer + an inner stream built from the carrier itself | AES-128-CTR under a per-entry key |
 | ChaCha, 2026-12-09 | masked slots behind the relocation directory (a full mask per slot) | outer layer from the loader's inline parameter records + a derived inner stream (counter 1) | AES-128-CTR, the length field counting a 4-byte decrypted prefix |
+| ChaCha, 2026-12-16 | as 2026-12-09 (since 2026-12-11 the label is NUL-terminated before its 0x90 padding) | as 2026-12-09 | AES-128-CTR as 2026-12-09, but with 32 metadata bytes, a new table stream and a new entry key |
 
 ## Usage
 
@@ -69,13 +70,17 @@ Then build `ncguard-unpacker.sln` (Release | x64).
    one more ChaCha layer whose key the bbt module installs at run time; the unpacker emulates that
    routine to get it. Since 2026-12 each entry is also AES-128-CTR encrypted under a key derived
    from its own metadata bytes with a keyed BLAKE2s; since 2026-12-09 the record's length field
-   counts a 4-byte prefix that is decrypted but discarded, and the table layout differs accordingly
-   (both layouts are tried, decided by record 0). The 32-byte BLAKE2s key of the 2026-12 layout is
+   counts a 4-byte prefix that is decrypted but discarded, and the table layout differs accordingly.
+   All record layouts are tried (2026-12: 50 metadata bytes; 2026-12-09: 48; 2026-12-16: 32) and
+   the one the whole table fits is taken, record 0 deciding when more than one does. The table
+   stream is emulated from the bbt module or taken from the built-in list in `chacha.cpp` (it
+   changed with the 2026-12-16 build: same constants, new key and nonce); the first one the table
+   parses under is taken. The 32-byte BLAKE2s key of the 2026-12 layout is
    read from the bbt module: its routine stores the key one immediate byte at a time, each XOR the
    same constant, so every such run of stores is tried and the decoded entries decide. The 2026-12-09
-   module hides its keys differently (a derived keystream, no immediate stores), so that layout uses
-   its built-in key for now and says so. The built-in values (`chacha.cpp`, `masked.cpp`) are
-   fallbacks and are reported as such.
+   and 2026-12-16 modules hide their keys differently (a derived keystream, no immediate stores), so
+   those layouts use their built-in keys for now and say so. The built-in values (`chacha.cpp`,
+   `masked.cpp`) are fallbacks and are reported as such.
 5. Read entry point, image base, characteristics and data directories from the module's compact
    header.
 6. Write a normal file-aligned PE on top of the packed file's DOS stub, Rich header and NT headers,
@@ -89,8 +94,8 @@ Then build `ncguard-unpacker.sln` (Release | x64).
 | `common.*` | byte helpers, bounds-checked `View`, file I/O, `parallel_for` |
 | `container.*` | records table and frame splitting (shared by all generations) |
 | `legacy.*` | `ncg::legacy`: XOR key recovery, LZSS |
-| `chacha.*` | `ncg::chacha`: ChaCha streams (constants and counter per key set), raw inflate, detection, code-block |
-| `masked.*` | `ncg::masked`: the 2026-12 envelope (locator, key block, masked labels), record 0's inner stream, AES-CTR code-block entries in both record layouts and their key, recovered from the bbt module where possible |
+| `chacha.*` | `ncg::chacha`: ChaCha streams (constants and counter per key set; the built-in code-block table streams), raw inflate, detection, code-block |
+| `masked.*` | `ncg::masked`: the 2026-12 envelope (locator, key block, masked labels), record 0's inner stream, AES-CTR code-block entries in every record layout and their key, recovered from the bbt module where possible |
 | `stub.*` | `ncg::stub`: the 2026-12 outer ChaCha streams, recovered from the stub's stack frames and validated against the carrier's containers (Unicorn) |
 | `fullslot.*` | `ncg::fullslot`: the 2026-12-09 "masked slots" carrier: TLS/import/relocation validation, descriptor table via the runtime-state mirrors, stream parameters from the loader's inline records |
 | `crypto.*` | `ncg::crypto`: AES-128-CTR and keyed BLAKE2s |
@@ -111,6 +116,9 @@ Then build `ncguard-unpacker.sln` (Release | x64).
   stream read from the file itself)
 - AION2.exe, build 2026.12.10 (2026-12-11 micro update: same masked-slots generation, labels now
   NUL-terminated before the 0x90 padding)
+- AION2.exe GLOBAL [2.0.16.0.2026121636], build 2026.12.15 (2026-12-16: code-block records with
+  32 metadata bytes under a new table stream and entry key; 6,068 entries restored; every stream
+  read from the file itself)
 
 ## Disclaimer
 

@@ -21,8 +21,14 @@ namespace ncg::chacha {
         struct KeySetHex {
             std::string_view name;
             std::array<StreamHex, 4> stream;
-            bool inner_from_file;     // stream 2 is built from the carrier's first section instead (masked::Envelope)
+            bool inner_from_file;
         };
+
+        // The code-block table streams of the AES-CTR generations, in the order they are tried when the key cannot be derived from the bbt module. 2026-12-16 kept the constants and changed key and nonce.
+        constexpr std::array<StreamHex, 2> kCodeBlockTables = { {
+            { { 0x3f72b0d5, 0x8e4a19c7, 0x59c3e714, 0xa61d48e2 }, "7be429a6d1538f36c2954af761be18d5832cfa4769b3e82594cd517ea238f164", "c532f86da1479e23db7418e6", 2 },
+            { { 0x3f72b0d5, 0x8e4a19c7, 0x59c3e714, 0xa61d48e2 }, "0c9b0cb4fe82288611b35d8d1f714539b2d516347b079301149dc82655c42639", "dc6aebc6799683d995c6d660", 2 },
+        } };
 
         constexpr std::array<KeySetHex, 2> kKeySets = { {
             { "g38", { {
@@ -31,13 +37,12 @@ namespace ncg::chacha {
                 { kConstants, "e62b9541fc73a816d25e8934c762fb1da34875ce57b923e16ad4823fac19f564", "b53ef842d719a46ce1852b97", 2 },
                 { kConstants, "7be429a6d1538f36c2954af761be18d5832cfa4769b3e82594cd517ea238f164", "c532f86da1479e23db7418e6", 2 },
             } }, false },
-            // 2026-12: a constant set per stream, passed to the cipher by pointer; the inner layer of record 0
-            // is not stored anywhere (see masked::Envelope).
+            // 2026-12: a constant set per stream, passed to the cipher by pointer; the inner layer of record 0 is not stored anywhere (see masked::Envelope).
             { "masked", { {
                 { { 0x5813a6d9, 0xc47b2e91, 0x3a8d17b2, 0x9f26c845 }, "0db6357e812a4fc92f6c7b3a94e1d852845be3296cf4178a0be7148ad5926c3f", "086f3ac517e9824bb3c984e1", 1 },
                 { { 0x57c18f34, 0xe39642b8, 0x14b573e9, 0x9a28d671 }, "6fe0b258c4913d7a185ec7932a8f64d1a0d7531f6eb2894cd2f3618a4b7c259e", "b0f6932e4ca7185d0f3cd587", 1 },
                 { kConstants, {}, {}, 2 },
-                { { 0x3f72b0d5, 0x8e4a19c7, 0x59c3e714, 0xa61d48e2 }, "7be429a6d1538f36c2954af761be18d5832cfa4769b3e82594cd517ea238f164", "c532f86da1479e23db7418e6", 2 },
+                kCodeBlockTables[0],
             } }, true },
         } };
 
@@ -65,6 +70,27 @@ namespace ncg::chacha {
             }();
 
             return table[set];
+        }
+
+        const std::array<Stream, kCodeBlockTables.size()>& code_block_tables()
+        {
+            static const auto table = [] {
+                std::array<Stream, kCodeBlockTables.size()> out{};
+
+                for (std::size_t i = 0; i < out.size(); ++i) {
+                    const auto& h = kCodeBlockTables[i];
+                    std::array<Byte, 16> constants;
+
+                    for (std::size_t w = 0; w < 4; ++w)
+                        store_le(constants.data() + 4 * w, h.constants[w], 4);
+
+                    out[i] = make_stream(constants, from_hex(h.key), from_hex(h.nonce), h.counter0);
+                }
+
+                return out;
+            }();
+
+            return table;
         }
 
         using Block = std::array<Byte, 64>;
@@ -533,9 +559,15 @@ namespace ncg::chacha {
         return kKeySets[set].inner_from_file;
     }
 
-    bool has_code_block_stream(std::size_t set)
+    // The built-in code-block table streams, in the order they are tried.
+    std::size_t code_block_table_count()
     {
-        return !kKeySets[set].stream[3].key.empty();
+        return kCodeBlockTables.size();
+    }
+
+    const Stream& code_block_table(std::size_t table)
+    {
+        return code_block_tables().at(table);
     }
 
     const char* variant_name(Variant v)
@@ -570,16 +602,12 @@ namespace ncg::chacha {
         std::copy_n(payload.end() - 4, 4, tail.begin());
 
         const U64 pos = payload.size() - 4;
-        Block ks;
 
         for (const Stream* s : { &outer, inner }) {
             if (!s)
                 continue;
 
-            block(*s, s->counter0 + U32(pos / 64), ks);
-
-            for (std::size_t k = 0; k < 4; ++k)
-                tail[k] ^= ks[pos % 64 + k];
+            xor_serial(tail, pos, *s, nullptr);
         }
 
         return load_u32(tail.data()) == kContainerTrailer;
@@ -648,10 +676,10 @@ namespace ncg::chacha {
         return found;
     }
 
-    CodeBlock parse_code_block(const std::vector<Bytes>& regions, std::size_t set, const pe::Module* bbt, std::string* note)
+    CodeBlock parse_code_block(const std::vector<Bytes>& regions, const Stream& table, const pe::Module* bbt, std::string* note)
     {
         Bytes stream = join_regions(regions);
-        xor_layers(stream, 0, layers(set)[3], nullptr);
+        xor_layers(stream, 0, table, nullptr);
         return finish_code_block(std::move(stream), bbt, note);
     }
 
